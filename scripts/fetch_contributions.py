@@ -2,8 +2,9 @@
 """
 Scrape real daily contribution counts from GitHub's public, unauthenticated
 contributions endpoint (the same fragment the profile page itself uses) and
-write data/contributions.json with the raw days plus derived stats
-(current streak, longest streak, best day, monthly totals).
+write data/contributions.json with the raw days, derived stats
+(current streak, longest streak, best day, monthly totals), and the current
+calendar year's days for the profile heatmap.
 
 No token, no auth, no GraphQL -- just the public HTML GitHub already serves.
 Run daily by .github/workflows/update-profile-art.yml.
@@ -22,20 +23,22 @@ URL = f"https://github.com/users/{USERNAME}/contributions"
 OUT_PATH = os.path.join(os.path.dirname(__file__), "..", "data", "contributions.json")
 
 
-def fetch_days():
-    resp = requests.get(URL, headers={"User-Agent": "profile-readme-bot/1.0"}, timeout=30)
+def fetch_days(year=None):
+    url = URL if year is None else f"{URL}?from={year}-01-01&to={year}-12-31"
+    resp = requests.get(url, headers={"User-Agent": "profile-readme-bot/1.0"}, timeout=30)
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
 
     cells = soup.select("td.ContributionCalendar-day")
     if not cells:
-        print("no calendar cells found -- github markup may have changed", file=sys.stderr)
-        sys.exit(1)
+        raise RuntimeError("no calendar cells found -- github markup may have changed")
 
     days = []
     for td in cells:
         date = td.get("data-date")
         if not date:
+            continue
+        if year is not None and not date.startswith(f"{year}-"):
             continue
         td_id = td.get("id")
         tooltip_el = soup.find("tool-tip", attrs={"for": td_id}) if td_id else None
@@ -49,6 +52,18 @@ def fetch_days():
 
     days.sort(key=lambda d: d["date"])
     return days
+
+
+def pad_year_days(year, days):
+    by_date = {d["date"]: d for d in days if d["date"].startswith(f"{year}-")}
+    cur = datetime.date(year, 1, 1)
+    end = datetime.date(year, 12, 31)
+    full = []
+    while cur <= end:
+        iso = cur.isoformat()
+        full.append(by_date.get(iso, {"date": iso, "count": 0, "level": 0}))
+        cur += datetime.timedelta(days=1)
+    return full
 
 
 def compute_current_streak(days):
@@ -84,7 +99,7 @@ def compute_longest_streak(days):
     return longest, longest_start, longest_end
 
 
-def build_data(days):
+def build_data(days, year=None, year_days=None):
     total = sum(d["count"] for d in days)
     active_days = sum(1 for d in days if d["count"] > 0)
     best = max(days, key=lambda d: d["count"])
@@ -97,7 +112,7 @@ def build_data(days):
         monthly[key] = monthly.get(key, 0) + d["count"]
     monthly_list = [{"month": k, "total": v} for k, v in sorted(monthly.items())]
 
-    return {
+    data = {
         "username": USERNAME,
         "generated_at": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
         "range": {"start": days[0]["date"], "end": days[-1]["date"]},
@@ -110,14 +125,35 @@ def build_data(days):
         "monthly": monthly_list,
         "days": days,
     }
+    if year is not None and year_days is not None:
+        data["current_year"] = {
+            "year": year,
+            "range": {"start": year_days[0]["date"], "end": year_days[-1]["date"]},
+            "total_contributions": sum(d["count"] for d in year_days),
+            "days": year_days,
+        }
+    return data
 
 
 if __name__ == "__main__":
-    days = fetch_days()
-    data = build_data(days)
+    try:
+        days = fetch_days()
+    except RuntimeError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
+
+    year = int(os.environ.get("GH_HEATMAP_YEAR") or days[-1]["date"][:4])
+    try:
+        year_days = pad_year_days(year, fetch_days(year=year))
+    except Exception as e:
+        print(f"year {year} scrape failed ({e}); deriving from rolling days", file=sys.stderr)
+        year_days = pad_year_days(year, days)
+
+    data = build_data(days, year=year, year_days=year_days)
     os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
     with open(OUT_PATH, "w") as f:
         json.dump(data, f, indent=2)
-    print(f"wrote {OUT_PATH}: {data['total_contributions']} contributions, "
+    print(f"wrote {OUT_PATH}: {data['total_contributions']} contributions (last year), "
+          f"{data['current_year']['total_contributions']} in {year}, "
           f"current streak {data['current_streak']['length']}, "
           f"longest streak {data['longest_streak']['length']}")
